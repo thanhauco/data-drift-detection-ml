@@ -210,6 +210,13 @@ class DriftDetector:
                 out[label] = s.astype(str).value_counts(normalize=True).head(10).to_dict()
             chi2 = next(t for t in tests if t.test == "chi2")
             out["unseen_categories"] = chi2.details.get("unseen_categories", [])
+            out["unseen_share"] = float(cur.dropna().astype(str).isin(out["unseen_categories"]).mean())
+        ref_c, cur_c, labels = stats.binned_distributions(ref, cur, self.kinds[name], self.bins)
+        out["histogram"] = {
+            "labels": labels[:30],
+            "reference": (ref_c / max(ref_c.sum(), 1)).tolist()[:30],
+            "current": (cur_c / max(cur_c.sum(), 1)).tolist()[:30],
+        }
         return out
 
     def detect(self, current: pd.DataFrame) -> DriftReport:

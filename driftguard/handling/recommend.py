@@ -22,7 +22,11 @@ class Recommendation:
         return f"({self.priority}) {self.action}{scope}: {self.reason}"
 
 
-def recommend_actions(report: DriftReport, missing_rate_tolerance: float = 0.05) -> list[Recommendation]:
+def recommend_actions(
+    report: DriftReport,
+    missing_rate_tolerance: float = 0.05,
+    min_unseen_share: float = 0.01,
+) -> list[Recommendation]:
     """Suggest how to respond to the drift in ``report``.
 
     Data-quality problems come first: a broken upstream join or a new
@@ -42,7 +46,7 @@ def recommend_actions(report: DriftReport, missing_rate_tolerance: float = 0.05)
             missing_jump,
         ))
 
-    unseen = [f.name for f in report.features.values() if f.stats.get("unseen_categories")]
+    unseen = [f.name for f in report.features.values() if f.stats.get("unseen_share", 0) >= min_unseen_share]
     if unseen:
         recs.append(Recommendation(
             "update_encoders", "high",
