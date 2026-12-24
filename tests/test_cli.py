@@ -42,3 +42,26 @@ def test_stream_command(tmp_path, capsys):
     assert main(["stream", str(path), "--column", "loss", "--fail-on-drift"]) == 1
     assert "drift point" in capsys.readouterr().out
     assert main(["stream", str(path), "--column", "missing"]) == 2
+
+
+def test_compare_with_calibration(csvs):
+    args = ["compare", str(csvs["ref"]), "--exclude", "id", "--calibrate", "--fail-on-drift"]
+    assert main(args[:2] + [str(csvs["same"])] + args[2:]) == 0
+    assert main(args[:2] + [str(csvs["drift"])] + args[2:]) == 1
+
+
+def test_monitor_command(csvs, tmp_path, capsys):
+    rng = np.random.default_rng(0)
+    mean = np.repeat([0, 0, 2, 2], 200)
+    data = pd.DataFrame({
+        "ts": np.repeat(pd.date_range("2026-01-01", periods=4), 200),
+        "id": range(800), "x": rng.normal(mean, 1), "c": rng.choice(["a", "b"], 800),
+    })
+    path, out = tmp_path / "events.csv", tmp_path / "history.csv"
+    data.to_csv(path, index=False)
+    args = ["monitor", str(path), "--reference", str(csvs["ref"]), "--time-column", "ts",
+            "--freq", "D", "--exclude", "id", "--csv", str(out), "--fail-on-drift"]
+    assert main(args) == 1
+    assert capsys.readouterr().out.count("ALERT") == 1
+    assert pd.read_csv(out)["dataset_drift"].tolist() == [False, False, True, True]
+    assert main(["monitor", str(path), "--reference", str(csvs["ref"]), "--time-column", "nope"]) == 2

@@ -1,6 +1,7 @@
 """Command-line interface.
 
     driftguard compare reference.csv current.csv --html report.html --fail-on-drift
+    driftguard monitor events.csv --reference train.csv --time-column ts --freq W
     driftguard stream predictions.csv --column error --detector ddm
 """
 
@@ -15,6 +16,7 @@ import pandas as pd
 from driftguard.concept import DDM, EDDM
 from driftguard.detector import DriftDetector
 from driftguard.handling.recommend import recommend_actions
+from driftguard.monitor import DriftMonitor
 from driftguard.report import save_html
 from driftguard.streaming import ADWIN, PageHinkley
 
@@ -45,6 +47,9 @@ def _compare(args: argparse.Namespace) -> int:
         drift_share=args.drift_share,
         bins=args.bins,
     )
+    if args.calibrate:
+        # Hold out at most half the reference so the remainder stays representative.
+        detector.calibrate(sample_size=max(1, min(len(current), len(reference) // 2)))
     report = detector.detect(current)
     print(report.summary())
     print("\nRecommended actions:")
@@ -58,6 +63,35 @@ def _compare(args: argparse.Namespace) -> int:
     if args.html:
         print(f"HTML report: {save_html(report, args.html, title=args.title)}")
     return 1 if args.fail_on_drift and report.dataset_drift else 0
+
+
+def _monitor(args: argparse.Namespace) -> int:
+    data = _read(args.file)
+    if args.time_column not in data.columns:
+        print(f"error: column {args.time_column!r} not found", file=sys.stderr)
+        return 2
+    monitor = DriftMonitor(
+        _read(args.reference),
+        time_column=args.time_column,
+        freq=args.freq,
+        min_window_size=args.min_window_size,
+        persistence=args.persistence,
+        exclude=args.exclude or (),
+        min_psi=args.min_psi,
+        drift_share=args.drift_share,
+    )
+    result = monitor.run(data)
+    if not result.windows:
+        print(f"No window has at least {args.min_window_size} rows")
+        return 0
+    history = result.history()
+    print(history.to_string(index=False))
+    for alert in result.alerts:
+        print(f"ALERT {alert.message}")
+    if args.csv:
+        Path(args.csv).parent.mkdir(parents=True, exist_ok=True)
+        history.to_csv(args.csv, index=False)
+    return 1 if args.fail_on_drift and result.alerts else 0
 
 
 def _stream(args: argparse.Namespace) -> int:
@@ -91,11 +125,27 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_.add_argument("--min-psi", type=float, default=0.1, help="minimum PSI for a feature to count as drifted")
     cmp_.add_argument("--drift-share", type=float, default=0.3, help="share of drifted features for dataset drift")
     cmp_.add_argument("--bins", type=int, default=10)
+    cmp_.add_argument("--calibrate", action="store_true",
+                      help="learn per-feature PSI thresholds from the reference (good for small batches)")
     cmp_.add_argument("--json", help="write the full report as JSON")
     cmp_.add_argument("--html", help="write a self-contained HTML report")
     cmp_.add_argument("--title", default="Data drift report")
     cmp_.add_argument("--fail-on-drift", action="store_true", help="exit with status 1 on dataset drift")
     cmp_.set_defaults(func=_compare)
+
+    mon = sub.add_parser("monitor", help="track drift over time windows of timestamped data")
+    mon.add_argument("file")
+    mon.add_argument("--reference", required=True, help="reference (training) data")
+    mon.add_argument("--time-column", required=True)
+    mon.add_argument("--freq", default="W", help="window size as a pandas offset: D, W, MS, ...")
+    mon.add_argument("--min-window-size", type=int, default=100)
+    mon.add_argument("--persistence", type=int, default=2, help="consecutive drifting windows before an alert")
+    mon.add_argument("--exclude", nargs="+")
+    mon.add_argument("--min-psi", type=float, default=0.1)
+    mon.add_argument("--drift-share", type=float, default=0.3)
+    mon.add_argument("--csv", help="write the per-window history as CSV")
+    mon.add_argument("--fail-on-drift", action="store_true", help="exit with status 1 if any alert fires")
+    mon.set_defaults(func=_monitor)
 
     stream = sub.add_parser("stream", help="run an online detector over one column")
     stream.add_argument("file")
