@@ -179,6 +179,36 @@ class DriftDetector:
         self.multivariate = list(multivariate)
         self.alpha, self.correction, self.min_psi = alpha, correction, min_psi
         self.drift_share, self.bins, self.random_state = drift_share, bins, random_state
+        self.psi_thresholds = {name: min_psi for name in self.features}
+
+    def calibrate(self, sample_size: int, n_bootstrap: int = 50, quantile: float = 0.99) -> "DriftDetector":
+        """Raise per-feature PSI thresholds to match the reference's own sampling noise.
+
+        PSI is biased upwards for small batches and high-cardinality features,
+        so a fixed 0.1 can fire on pure noise. This repeatedly holds out
+        ``sample_size`` reference rows (use your typical batch size), measures
+        their PSI against the remainder, and takes the given quantile as the
+        threshold. ``min_psi`` stays the floor.
+        """
+        n = len(self.reference)
+        if not 0 < sample_size < n:
+            raise ValueError("sample_size must be between 1 and the number of reference rows - 1")
+        rng = np.random.default_rng(self.random_state)
+        null: dict[str, list[float]] = {name: [] for name in self.features}
+        for _ in range(n_bootstrap):
+            held_out = np.zeros(n, dtype=bool)
+            held_out[rng.choice(n, sample_size, replace=False)] = True
+            for name in self.features:
+                column = self.reference[name]
+                ref, cur = column[~held_out], column[held_out]
+                if ref.dropna().empty or cur.dropna().empty:
+                    continue
+                null[name].append(stats.psi(ref, cur, kind=self.kinds[name], bins=self.bins).statistic)
+        self.psi_thresholds = {
+            name: max(self.min_psi, float(np.quantile(values, quantile))) if values else self.min_psi
+            for name, values in null.items()
+        }
+        return self
 
     def _run_feature_tests(self, name: str, ref: pd.Series, cur: pd.Series) -> list[TestResult]:
         kind = self.kinds[name]
@@ -241,7 +271,7 @@ class DriftDetector:
         for name, p, adj in zip(names, raw_p, adjusted):
             ref, cur, tests = per_feature[name]
             psi_value = next(t for t in tests if t.test == "psi").statistic
-            drift = bool(adj < self.alpha and psi_value >= self.min_psi)
+            drift = bool(adj < self.alpha and psi_value >= self.psi_thresholds[name])
             features[name] = FeatureDrift(
                 name=name,
                 kind=self.kinds[name],
@@ -272,6 +302,7 @@ class DriftDetector:
                 "alpha": self.alpha,
                 "correction": self.correction,
                 "min_psi": self.min_psi,
+                "psi_thresholds": self.psi_thresholds,
                 "drift_share": self.drift_share,
                 "numeric_tests": self.numeric_tests,
                 "categorical_tests": self.categorical_tests,

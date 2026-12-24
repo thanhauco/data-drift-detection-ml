@@ -91,3 +91,22 @@ def test_corrections():
     p = [0.01, 0.04, 0.03, 0.5]
     assert bonferroni(p).tolist() == pytest.approx([0.04, 0.16, 0.12, 1.0])
     assert benjamini_hochberg(p).tolist() == pytest.approx([0.04, 0.0533333, 0.0533333, 0.5], rel=1e-4)
+
+
+def test_calibrated_thresholds_absorb_small_batch_noise():
+    rng = np.random.default_rng(0)
+    cities = [f"city_{i}" for i in range(60)]
+    ref = pd.DataFrame({"city": rng.choice(cities, 5000), "x": rng.normal(size=5000)})
+    detector = DriftDetector(ref).calibrate(sample_size=200)
+    assert detector.psi_thresholds["city"] > 0.2
+    assert detector.psi_thresholds["x"] < detector.psi_thresholds["city"]
+
+    fresh = pd.DataFrame({"city": rng.choice(cities, 200), "x": rng.normal(size=200)})
+    assert not detector.detect(fresh).dataset_drift
+    moved = pd.DataFrame({"city": rng.choice(cities[:15], 200), "x": rng.normal(1.5, 1, 200)})
+    assert set(detector.detect(moved).drifted_features) == {"city", "x"}
+
+
+def test_calibrate_validates_sample_size(reference):
+    with pytest.raises(ValueError):
+        DriftDetector(reference).calibrate(sample_size=len(reference))
