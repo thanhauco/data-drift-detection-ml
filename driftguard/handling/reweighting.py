@@ -49,7 +49,7 @@ class ImportanceWeighter:
         x = np.vstack([x_ref, x_cur])
         y = np.concatenate([np.zeros(len(x_ref)), np.ones(len(x_cur))])
         model = self.model if self.model is not None else make_pipeline(
-            StandardScaler(), LogisticRegression(C=1.0, max_iter=2000)
+            StandardScaler(), LogisticRegression(max_iter=2000)
         )
 
         folds = StratifiedKFold(n_splits=self.cv, shuffle=True, random_state=self.random_state)
