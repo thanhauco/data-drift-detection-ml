@@ -87,7 +87,7 @@ Which part changed decides what you should do about it.
 | Type | What changes | Example | Visible without labels? | Typical fix |
 |---|---|---|---|---|
 | **Covariate shift** | `P(X)`; `P(y \| X)` stable | App launches in a new country; users skew older | ✅ yes | Importance reweighting, retrain |
-| **Prior / label shift** | `P(y)`; `P(X \| y)` stable | Fraud rate doubles during holidays | ⚠️ partly, via `P(X)` side-effects and prediction drift | Recalibrate, adjust thresholds / class weights |
+| **Prior / label shift** | `P(y)`; `P(X \| y)` stable | Fraud rate doubles during holidays | ⚠️ partly, via `P(X)` side-effects and prediction drift | Correct probabilities with `LabelShiftEstimator` |
 | **Concept drift** | `P(y \| X)` | Competitor price cut: the same customer now churns | ❌ needs labels | Retrain on post-drift data |
 | **Interaction drift** | Joint `P(X)` while every marginal is stable | Correlation between tenure and spend flips | ✅ only with multivariate tests | Investigate segments, retrain |
 | **Data-quality "drift"** | The pipeline, not the world | Upstream join breaks → 10% nulls; new unmapped category | ✅ yes | Fix the pipeline, not the model |
@@ -135,6 +135,12 @@ conditions hold:
 adjusted p-value < alpha   AND   PSI >= min_psi   (default 0.1)
 ```
 
+A fixed PSI cutoff is too strict for small batches and high-cardinality
+features: a 60-value category in a 200-row batch has a PSI near 0.6 with no
+drift at all. `detector.calibrate(sample_size=200)` learns each feature's
+threshold from the reference's own sampling noise. In that setup it cut the
+false-alarm rate from 4% to 1%.
+
 ### 3. Multiple-testing correction
 
 Testing 50 features at α = 0.05 gives ~2.5 false alarms per run by chance.
@@ -171,6 +177,20 @@ For signals that arrive one value at a time (a feature, a score, a per-row loss)
 | `DDM` | 0/1 errors | Error rate `p + s` vs its historical minimum; **warning** at 2σ, **drift** at 3σ | Classifier concept drift |
 | `EDDM` | 0/1 errors | Distance *between* errors | Earlier detection of gradual drift (more false alarms) |
 
+### 7. Monitoring over time (`driftguard.monitor`)
+
+`DriftMonitor` splits timestamped data into windows, tracks PSI per feature
+per window, finds when drift began, and alerts only after it has persisted:
+
+```python
+from driftguard import DriftMonitor
+
+monitor = DriftMonitor(reference, time_column="ts", freq="W", persistence=2,
+                       on_alert=lambda a: print(a.message))
+result = monitor.run(production)
+result.first_drift(); result.history(); result.psi_table()
+```
+
 ---
 
 ## How to handle drift
@@ -189,6 +209,23 @@ a broken join beats retraining on broken data.
 Check whether the drifted features are important to the model, and whether
 labelled performance actually dropped. If drift is mild and performance is
 stable, keep monitoring (`no_action` / `monitor_performance`).
+
+Two tools help before labels arrive:
+
+```python
+from driftguard.impact import drift_impact, model_importances
+from driftguard.performance import PerformanceEstimator
+
+# Rank drift by PSI x model importance: big shifts in unused features sink to the bottom
+drift_impact(report, model_importances(model, X_val, y_val))
+
+# Expected accuracy / precision / recall / F1 of an unlabelled batch (binary classifiers)
+PerformanceEstimator(model).fit(X_val, y_val).estimate(X_new)
+```
+
+The estimate assumes `P(y | X)` is unchanged and gets less precise as inputs move
+further from the reference (within ~2.5 points at a 0.5σ shift in the tests,
+~5 at 1σ). It **cannot see concept drift**: only real labels can.
 
 ### Step 3: Labels delayed? Reweight for covariate shift
 
@@ -215,6 +252,19 @@ On the bundled covariate-shift scenario (`examples/02_handle_covariate_shift.py`
 Reweighting helps when the model is *misspecified*. It shifts capacity toward
 the region that now matters. Watch `overlap` (effective sample size ÷ n): when it
 gets very small, the domains barely overlap and you need new labels.
+
+If instead the *class balance* moved (label shift), `LabelShiftEstimator`
+recovers the new class frequencies from unlabelled predictions and corrects the
+probabilities, with no retraining. In example 04 the positive rate falls from 48% to 15%;
+it estimates 15.2%, and accuracy goes from 0.772 to 0.876.
+
+```python
+from driftguard.handling import LabelShiftEstimator
+
+shift = LabelShiftEstimator(model).fit(X_val, y_val)   # labelled held-out data
+shift.estimate(X_new)                                  # no labels needed
+proba = shift.predict_proba(X_new)
+```
 
 ### Step 4: Labels available? Retrain on post-drift data
 
@@ -262,13 +312,16 @@ driftguard compare train.csv prod_week42.parquet \
     --html reports/week42.html --json reports/week42.json \
     --fail-on-drift
 
+# Drift per week, alerting after 2 consecutive drifting windows
+driftguard monitor events.csv --reference train.csv --time-column ts --freq W --persistence 2
+
 # Online detection over a single column (feature, score or 0/1 error)
 driftguard stream predictions.csv --column is_error --detector ddm
 ```
 
 `compare` options: `--features`, `--exclude`, `--categorical`, `--numeric`,
 `--alpha`, `--correction {bh,bonferroni,none}`, `--min-psi`, `--drift-share`,
-`--bins`, `--title`. Supported inputs are CSV, Parquet, JSON and JSONL.
+`--calibrate`, `--bins`, `--title`. Supported inputs are CSV, Parquet, JSON and JSONL.
 `python -m driftguard` works too.
 
 ---
@@ -277,10 +330,12 @@ driftguard stream predictions.csv --column is_error --detector ddm
 
 | Module | Key objects |
 |---|---|
-| `driftguard` | `DriftDetector`, `DriftReport`, `FeatureDrift`, `ADWIN`, `PageHinkley`, `DDM`, `EDDM` |
+| `driftguard` | `DriftDetector`, `DriftMonitor`, `DriftReport`, `FeatureDrift`, `ADWIN`, `PageHinkley`, `DDM`, `EDDM` |
 | `driftguard.stats` | `ks_test`, `cramer_von_mises_test`, `wasserstein_test`, `psi`, `js_divergence`, `chi2_test`, `mmd_test`, `classifier_drift_test` |
 | `driftguard.stats.correction` | `benjamini_hochberg`, `bonferroni` |
-| `driftguard.handling` | `ImportanceWeighter`, `AdaptiveModel`, `recommend_actions` |
+| `driftguard.performance` | `PerformanceEstimator`, `expected_metrics`, `realized_metrics` |
+| `driftguard.impact` | `drift_impact`, `model_importances` |
+| `driftguard.handling` | `ImportanceWeighter`, `LabelShiftEstimator`, `AdaptiveModel`, `recommend_actions` |
 | `driftguard.report` | `render_html`, `save_html` |
 | `driftguard.simulate` | `make_scenario`, `make_stream` |
 
@@ -296,6 +351,7 @@ driftguard stream predictions.csv --column is_error --detector ddm
 python examples/01_batch_drift_report.py      # every drift type, HTML reports in ./reports
 python examples/02_handle_covariate_shift.py  # importance reweighting before labels arrive
 python examples/03_concept_drift_stream.py    # AdaptiveModel vs static on abrupt/gradual/incremental drift
+python examples/04_monitor_and_label_free.py  # weekly monitoring, impact, label-free accuracy, label shift
 ```
 
 Example 01 also shows each detector's blind spots:
@@ -321,7 +377,10 @@ driftguard/
 ├── detector.py       DriftDetector, DriftReport
 ├── streaming.py      PageHinkley, ADWIN
 ├── concept.py        DDM, EDDM
-├── handling/         ImportanceWeighter, AdaptiveModel, recommend_actions
+├── monitor.py        DriftMonitor over time windows
+├── performance.py    label-free performance estimation
+├── impact.py         drift x model importance
+├── handling/         ImportanceWeighter, LabelShiftEstimator, AdaptiveModel, recommend_actions
 ├── report.py         HTML report
 ├── simulate.py       synthetic drift scenarios and streams
 └── cli.py            `driftguard` command
